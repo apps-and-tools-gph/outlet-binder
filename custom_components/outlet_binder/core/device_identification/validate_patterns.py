@@ -27,6 +27,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from ..domain.facility_rules import IntegrationVocabulary
 from .facility_loader import (
     OB_FACILITY_VOCABULARY_PATH,
     VOCABULARY_FILE_NAME,
@@ -60,12 +61,17 @@ def _validate_yaml_file(path: Path, name: str, load: Callable[[Path], object]) -
     return True
 
 
-def _validate_pattern_path(path: Path, directory: Path) -> bool:
+def _validate_pattern_path(
+    path: Path,
+    directory: Path,
+    *,
+    vocabularies: dict[str, IntegrationVocabulary] | None = None,
+) -> bool:
     """`process_pattern_path` raises, rather than skips, for a broken OB facility
     vocabulary or integration vocabulary file (OB's defect, not the pattern's). Report
     that as the file's error line, not a traceback."""
     try:
-        pattern_id, result = process_pattern_path(path, directory)
+        pattern_id, result = process_pattern_path(path, directory, vocabularies=vocabularies)
     except ValueError as err:
         print(f"{path.relative_to(directory).with_suffix('')}: skipped: {err}")
         return False
@@ -74,8 +80,9 @@ def _validate_pattern_path(path: Path, directory: Path) -> bool:
 
 def _validate_directory(directory: Path) -> bool:
     ok = True
+    vocabularies: dict[str, IntegrationVocabulary] = {}
     for path in pattern_paths(directory):
-        ok &= _validate_pattern_path(path, directory)
+        ok &= _validate_pattern_path(path, directory, vocabularies=vocabularies)
     for path in vocabulary_paths(directory):
         ok &= _validate_yaml_file(path, str(path.relative_to(directory)), load_vocabulary_file)
     return ok

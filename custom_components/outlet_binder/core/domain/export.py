@@ -6,9 +6,9 @@ into one `Export`. `render_markdown` is the file to read and `render_json`
 the snapshot to parse or diff. Pure and dependency-free: the caller reads
 HA's registries and passes the answers in as maps.
 
-An Appliance has no area of its own, so its area is its host's effective one:
-the CO's `effective_ha_area_id`, or the Unmanaged Outlet's `ha_area_id`. The
-chain walk was already done by `get_full_state`; nothing here walks one.
+An Appliance has no area of its own, so its area is its upstream host's
+effective one (`appliance["effective_ha_area_id"]`), computed by
+`get_full_state` across COs, multi-socket Appliances, and Wall Sockets.
 
 Names in the history are the log's own snapshots, never today's names.
 """
@@ -45,6 +45,7 @@ class Export:
     cos: list[dict[str, Any]]
     co_sockets: list[dict[str, Any]]
     appliances: list[dict[str, Any]]
+    appliance_sockets: list[dict[str, Any]]
     plug_log: list[dict[str, Any]] | None
 
     @property
@@ -81,17 +82,6 @@ def build_export(
     def area_name(area_id: str | None) -> str | None:
         return area_name_of.get(area_id) if area_id is not None else None
 
-    cos_by_id = {co["co_id"]: co for co in state["cos"]}
-    co_id_of_socket = {socket["co_socket_id"]: socket["co_id"] for socket in state["co_sockets"]}
-    uo_by_id = {uo["uo_id"]: uo for uo in state["uos"]}
-
-    def host_area_id(appliance: dict[str, Any]) -> str | None:
-        socket_id = appliance["plugged_into_co_socket_id"]
-        if socket_id is not None:
-            return cos_by_id[co_id_of_socket[socket_id]]["effective_ha_area_id"]
-        uo_id = appliance["uo_id"]
-        return uo_by_id[uo_id]["ha_area_id"] if uo_id is not None else None
-
     uos = [{**uo, "area_name": area_name(uo["ha_area_id"])} for uo in state["uos"]]
     cos = [
         {
@@ -107,7 +97,7 @@ def build_export(
     appliances = [
         {
             **appliance,
-            "effective_area_name": area_name(host_area_id(appliance)),
+            "effective_area_name": area_name(appliance["effective_ha_area_id"]),
             "switch_entity_id": switch_entity_id_of.get(appliance["appliance_id"]),
         }
         for appliance in state["appliances"]
@@ -121,6 +111,9 @@ def build_export(
         cos=sorted(cos, key=lambda row: row["co_id"]),
         co_sockets=sorted(state["co_sockets"], key=lambda row: row["co_socket_id"]),
         appliances=sorted(appliances, key=lambda row: row["appliance_id"]),
+        appliance_sockets=sorted(
+            state["appliance_sockets"], key=lambda row: row["appliance_socket_id"]
+        ),
         plug_log=None if history is None else [asdict(entry) for entry in history],
     )
 
@@ -140,6 +133,7 @@ def render_json(export: Export) -> str:
         "cos": export.cos,
         "co_sockets": export.co_sockets,
         "appliances": export.appliances,
+        "appliance_sockets": export.appliance_sockets,
     }
     if export.plug_log is not None:
         document["plug_log"] = export.plug_log
@@ -187,7 +181,11 @@ def render_markdown(export: Export) -> str:
     Sockets, then Wall Sockets, then the history if it was asked for."""
     co_by_id = {co["co_id"]: co for co in export.cos}
     uo_by_id = {uo["uo_id"]: uo for uo in export.uos}
+    appliance_by_id = {appliance["appliance_id"]: appliance for appliance in export.appliances}
     socket_by_id = {socket["co_socket_id"]: socket for socket in export.co_sockets}
+    appliance_socket_by_id = {
+        socket["appliance_socket_id"]: socket for socket in export.appliance_sockets
+    }
     device_name_by_id = {
         **{co["co_id"]: co["alias"] for co in export.cos},
         **{appliance["appliance_id"]: appliance["name"] for appliance in export.appliances},
@@ -211,6 +209,11 @@ def render_markdown(export: Export) -> str:
             socket = socket_by_id[socket_id]
             host = co_by_id[socket["co_id"]]["alias"]
             return f"{host}{PLUGGED_INTO_SEPARATOR}{socket_text(socket)}"
+        appliance_socket_id = device["plugged_into_appliance_socket_id"]
+        if appliance_socket_id is not None:
+            app_socket = appliance_socket_by_id[appliance_socket_id]
+            host = appliance_by_id[app_socket["appliance_id"]]["name"]
+            return f"{host}{PLUGGED_INTO_SEPARATOR}{app_socket['position']}"
         uo_id = device["uo_id"]
         return uo_by_id[uo_id]["name"] if uo_id is not None else None
 
@@ -241,6 +244,11 @@ def render_markdown(export: Export) -> str:
         lines.append("- Plugged Into history")
     lines.append("")
 
+    appliances_sorted = sorted(
+        export.appliances,
+        key=lambda row: (*_name_key(row["name"]), *_name_key(row.get("type") or "")),
+    )
+
     lines += ["## Appliances", ""]
     if export.appliances:
         lines += _table(
@@ -253,9 +261,42 @@ def render_markdown(export: Export) -> str:
                     _cell(plugged_into(appliance)),
                     _cell(appliance["effective_area_name"]),
                 ]
-                for appliance in _by_name(export.appliances, "name")
+                for appliance in appliances_sorted
             ],
         )
+        for appliance in appliances_sorted:
+            count = appliance["socket_count"]
+            if count <= 0:
+                continue
+            sockets = sorted(
+                (
+                    socket
+                    for socket in export.appliance_sockets
+                    if socket["appliance_id"] == appliance["appliance_id"]
+                ),
+                key=lambda socket: (socket["position"], socket["appliance_socket_id"]),
+            )
+            socket_label = "1 socket" if count == 1 else f"{count} sockets"
+            heading_detail = (
+                f"{_line(appliance['type'])}, {socket_label}"
+                if appliance.get("type")
+                else socket_label
+            )
+            lines += [
+                "",
+                f"### {_line(appliance['name'])} ({heading_detail})",
+                "",
+                *_table(
+                    ["Socket [↓]", "Plugged in"],
+                    [
+                        [
+                            str(socket["position"]),
+                            _cell(device_name_by_id.get(socket["occupant_device_id"])),
+                        ]
+                        for socket in sockets
+                    ],
+                ),
+            ]
     else:
         lines.append("None.")
     lines.append("")

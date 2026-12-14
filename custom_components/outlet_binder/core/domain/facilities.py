@@ -244,11 +244,7 @@ def socket_facilities(
                 if entry is None:
                     gaps.add(_gap_of(entity, pattern))
                     continue
-                mirrors.extend(
-                    _mirrors_of(
-                        entity, entry, standard, pattern.integration_domain, pattern.manufacturer
-                    )
-                )
+                mirrors.extend(_mirrors_of(entity, entry, standard, pattern))
     return replace(_without_clashes(mirrors), gaps=tuple(sorted(gaps)))
 
 
@@ -281,8 +277,7 @@ def _mirrors_of(
     entity: RegistryEntity,
     entry: FacilityEntry,
     standard: Mapping[FacilityName, StandardFacility],
-    integration_domain: str,
-    manufacturer: str,
+    pattern: CoPattern,
 ) -> list[SocketFacility]:
     key = entry.recogniser.name
     rule = entry.rule
@@ -309,9 +304,9 @@ def _mirrors_of(
             SocketFacility(
                 source=entity.id,
                 domain=entity.domain,
-                id_suffix=f"{integration_domain}_{key}",
+                id_suffix=f"{pattern.integration_domain}_{key}",
                 display_name=entity.original_name or key,
-                vendor=manufacturer,
+                vendor=pattern.manufacturer,
             )
         )
     return found

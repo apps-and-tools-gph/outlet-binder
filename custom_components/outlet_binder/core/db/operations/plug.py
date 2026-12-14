@@ -1,12 +1,13 @@
 """Plugging a device into a socket, and unplugging it again.
 
-A plug goes four ways: an Appliance into a CO's socket, an Appliance into a
-Unmanaged Outlet, a CO into an Unmanaged Outlet, and a CO into another CO's socket,
-which chains them. The typed entry points below accept those call shapes and
-refuse anything else, so another pairing is "not found". They share one core,
-`_plug`, which takes any device and any socket and does not check their
-kinds, only that the device has a plug and that plugging it in would not make
-a loop.
+A plug goes six ways: an Appliance into a CO's socket, an Appliance into an
+Unmanaged Outlet, a CO into an Unmanaged Outlet, a CO into another CO's socket
+(chaining them), an Appliance into a multi-socket Appliance's socket, and a CO
+into a multi-socket Appliance's socket. The typed entry points below accept
+those call shapes and refuse anything else, so another pairing is "not found".
+They share one core, `_plug`, which takes any device and any socket and does not
+check their kinds, only that the device has a plug and that plugging it in would
+not make a loop.
 
 An operation here reads two or three concepts to write a third (the device,
 its socket and the socket's owner, to write the plug and its history), which
@@ -132,6 +133,28 @@ def _unplug(conn: sqlite3.Connection, *, device: Device, now: Timestamp) -> None
         plug_log_sql.close_for_device(conn, device_id=device.device_id, now=now)
 
 
+def _plug_into_socket(
+    conn: sqlite3.Connection,
+    *,
+    device_id: DeviceId,
+    device_type: DeviceType,
+    device_missing: str,
+    socket_id: SocketId,
+    host_type: DeviceType,
+    now: Timestamp,
+) -> None:
+    """Validate both ends of a targeted-socket plug inside one transaction and call `_plug`."""
+    with transaction.immediate(conn):
+        device = devices_sql.get(conn, device_id)
+        if device is None or device.device_type is not device_type:
+            raise _not_found(device is not None, device_missing)
+        socket = sockets_sql.get(conn, socket_id)
+        host = devices_sql.get(conn, socket.device_id) if socket is not None else None
+        if socket is None or host is None or host.device_type is not host_type:
+            raise _not_found(socket is not None, "That Socket no longer exists.")
+        _plug(conn, device=device, socket=socket, host=host, now=now)
+
+
 def create_plugged_into(
     conn: sqlite3.Connection, *, appliance_id: ApplianceId, socket_id: SocketId, now: Timestamp
 ) -> None:
@@ -146,15 +169,15 @@ def create_plugged_into(
     they are inside the transaction: without that, a concurrent writer could
     delete the Appliance between the check and the write.
     """
-    with transaction.immediate(conn):
-        appliance = devices_sql.get(conn, appliance_id)
-        if appliance is None or appliance.device_type is not DeviceType.APPLIANCE:
-            raise _not_found(appliance is not None, "That Appliance no longer exists.")
-        socket = sockets_sql.get(conn, socket_id)
-        host = devices_sql.get(conn, socket.device_id) if socket is not None else None
-        if socket is None or host is None or host.device_type is not DeviceType.CO:
-            raise _not_found(socket is not None, "That Socket no longer exists.")
-        _plug(conn, device=appliance, socket=socket, host=host, now=now)
+    _plug_into_socket(
+        conn,
+        device_id=appliance_id,
+        device_type=DeviceType.APPLIANCE,
+        device_missing="That Appliance no longer exists.",
+        socket_id=socket_id,
+        host_type=DeviceType.CO,
+        now=now,
+    )
 
 
 def unplug_plugged_into(
@@ -244,15 +267,15 @@ def plug_co_into_co_socket(
     `socket_id` is not a socket of a CO, and `LoopError` if the CO is the
     socket's owner or hangs above it.
     """
-    with transaction.immediate(conn):
-        co = devices_sql.get(conn, co_id)
-        if co is None or co.device_type is not DeviceType.CO:
-            raise _not_found(co is not None, "That Smart Device no longer exists.")
-        socket = sockets_sql.get(conn, socket_id)
-        host = devices_sql.get(conn, socket.device_id) if socket is not None else None
-        if socket is None or host is None or host.device_type is not DeviceType.CO:
-            raise _not_found(socket is not None, "That Socket no longer exists.")
-        _plug(conn, device=co, socket=socket, host=host, now=now)
+    _plug_into_socket(
+        conn,
+        device_id=co_id,
+        device_type=DeviceType.CO,
+        device_missing="That Smart Device no longer exists.",
+        socket_id=socket_id,
+        host_type=DeviceType.CO,
+        now=now,
+    )
 
 
 def unplug_co_from_co_socket(conn: sqlite3.Connection, *, co_id: CoId, now: Timestamp) -> None:
@@ -280,9 +303,9 @@ def plug_appliance_into_uo(
     """Plug an Appliance straight into an Unmanaged Outlet, with no PCO between.
 
     It records where the Appliance physically is. The Appliance takes a dumb
-    socket as `_take_dumb_socket` says, and an Appliance owns no socket, so
-    this can never make a loop. Raises `NotFoundError` if `appliance_id` is
-    not an Appliance or `uo_id` is not an Unmanaged Outlet.
+    socket as `_take_dumb_socket` says, and a Wall Socket has no plug so this
+    can never make a loop. Raises `NotFoundError` if `appliance_id` is not an
+    Appliance or `uo_id` is not an Unmanaged Outlet.
     """
     with transaction.immediate(conn):
         appliance = devices_sql.get(conn, appliance_id)
@@ -301,12 +324,80 @@ def unplug_appliance_from_uo(
     """Unplug an Appliance from its Unmanaged Outlet, if it is in one.
 
     A no-op if the id is not an Appliance or it is not plugged into an Unmanaged
-    Outlet, so it never takes an Appliance out of a CO's socket.
+    Outlet, so it never takes an Appliance out of a CO's or Appliance's socket.
     """
     _unplug_from(
         conn,
         device_id=appliance_id,
         device_type=DeviceType.APPLIANCE,
         host_type=DeviceType.UO,
+        now=now,
+    )
+
+
+def plug_appliance_into_appliance_socket(
+    conn: sqlite3.Connection, *, appliance_id: ApplianceId, socket_id: SocketId, now: Timestamp
+) -> None:
+    """Plug an Appliance into a numbered dumb socket of a multi-socket Appliance.
+
+    Displaces whichever of the Appliance's and the socket's current plugs exist,
+    then plugs in. Raises `NotFoundError` if `appliance_id` is not an Appliance
+    or `socket_id` is not a socket of an Appliance, and `LoopError` if the
+    Appliance is the socket's owner or hangs above it.
+    """
+    _plug_into_socket(
+        conn,
+        device_id=appliance_id,
+        device_type=DeviceType.APPLIANCE,
+        device_missing="That Appliance no longer exists.",
+        socket_id=socket_id,
+        host_type=DeviceType.APPLIANCE,
+        now=now,
+    )
+
+
+def unplug_appliance_from_appliance_socket(
+    conn: sqlite3.Connection, *, appliance_id: ApplianceId, now: Timestamp
+) -> None:
+    """Unplug an Appliance from the socket of another Appliance, if it is in one."""
+    _unplug_from(
+        conn,
+        device_id=appliance_id,
+        device_type=DeviceType.APPLIANCE,
+        host_type=DeviceType.APPLIANCE,
+        now=now,
+    )
+
+
+def plug_co_into_appliance_socket(
+    conn: sqlite3.Connection, *, co_id: CoId, socket_id: SocketId, now: Timestamp
+) -> None:
+    """Plug a PCO into a numbered dumb socket of a multi-socket Appliance.
+
+    Displaces whichever of the CO's and the socket's current plugs exist, then
+    plugs in. Raises `NotFoundError` if `co_id` is not a CO or `socket_id` is
+    not a socket of an Appliance, and `LoopError` if the CO is the socket's
+    owner or hangs above it.
+    """
+    _plug_into_socket(
+        conn,
+        device_id=co_id,
+        device_type=DeviceType.CO,
+        device_missing="That Smart Device no longer exists.",
+        socket_id=socket_id,
+        host_type=DeviceType.APPLIANCE,
+        now=now,
+    )
+
+
+def unplug_co_from_appliance_socket(
+    conn: sqlite3.Connection, *, co_id: CoId, now: Timestamp
+) -> None:
+    """Unplug a PCO from the socket of an Appliance, if it is in one."""
+    _unplug_from(
+        conn,
+        device_id=co_id,
+        device_type=DeviceType.CO,
+        host_type=DeviceType.APPLIANCE,
         now=now,
     )

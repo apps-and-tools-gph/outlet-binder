@@ -35,6 +35,7 @@ from homeassistant.util import dt as dt_util
 from .build_stamp import BUILD_STAMP_KEY, integration_version
 from .const import DOMAIN, ENTITY_ID_PREFIX, MODE_BATCH, MODE_IMMEDIATE, SIGNAL_SWITCHES_CHANGED
 from .db import edit_session
+from .db.operations import appliance_types as appliance_type_ops
 from .db.operations import devices as device_ops
 from .db.operations import sockets as socket_ops
 from .db.operations.errors import (
@@ -46,6 +47,7 @@ from .db.operations.errors import (
 from .db.operations.state import ExportData, get_export_data, list_co_socket_owners
 from .db.session import connection as db_connection
 from .db.sql import devices as devices_sql
+from .db.sql import pragma as pragma_sql
 from .device_identification.registry_match import fitting_patterns
 from .domain.appliance_mirrors import ON_OFF_ID_SUFFIX, mirror_unique_id
 from .domain.device_switch import plug_switch_unique_ids
@@ -73,6 +75,7 @@ from .domain.export import (
 )
 from .domain.identifiers import (
     ApplianceId,
+    ApplianceTypeId,
     CoId,
     DeviceId,
     HaAreaId,
@@ -357,19 +360,21 @@ async def handle_get_state(
     debug-only delete controls, the `socket_region` sidecar the
     panel uses to pick which regional socket icon to render, and the
     `mode` sidecar the panel uses to show whether a button stages, the
-    `ha_items` sidecar the panel's Appliance link to Home Assistant lists, and the
-    `build` stamp it shows in dialog titles in debug mode
+    `ha_items` sidecar the panel's Appliance link to Home Assistant lists, the
+    `build` stamp it shows in dialog titles in debug mode (and in About), and
+    `schema_version` (`PRAGMA user_version`) shown in About
     -- all purely presentational; the WebSocket handlers enforce the
     debug_mode gate and pick staged or immediate themselves regardless of
     what the panel shows, and socket_region drives no server-side
     behaviour at all."""
     db_path = _get_db_path(hass)
 
-    def _read() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any]]:
+    def _read() -> tuple[dict[str, list[dict[str, Any]]], dict[str, Any], int]:
         with db_connection(db_path) as conn:
-            return edit_session.projected_state_and_diff(conn)
+            state, sidecar = edit_session.projected_state_and_diff(conn)
+            return state, sidecar, pragma_sql.get_user_version(conn)
 
-    state, sidecar = await hass.async_add_executor_job(_read)
+    state, sidecar, schema_version = await hass.async_add_executor_job(_read)
     connection.send_result(
         msg["id"],
         {
@@ -380,6 +385,7 @@ async def handle_get_state(
             "socket_region": _get_socket_region(hass),
             "mode": MODE_IMMEDIATE if _get_immediate(hass) else MODE_BATCH,
             "build": _get_build(hass),
+            "schema_version": schema_version,
         },
     )
 
@@ -836,8 +842,9 @@ async def handle_create_uo(
     {
         vol.Required("type"): "outlet_binder/create_appliance",
         vol.Required("name"): NON_BLANK_STR,
-        vol.Optional("appliance_type"): vol.Any(str, None),
+        vol.Required("appliance_type_id"): NON_BLANK_STR,
         vol.Optional("description"): vol.Any(str, None),
+        vol.Optional("socket_count", default=0): STRICT_INT,
     }
 )
 @websocket_api.require_admin
@@ -847,27 +854,53 @@ async def handle_create_appliance(
 ) -> None:
     """Create an Appliance (docs/LLD.md §13), following create_uo's
     precedent: admin-gated, errors mapped by _run_write, bare ack.
-
-    The message field is `appliance_type`, not `type` -- the command's own
-    schema discriminator key *is* "type"
-    (`vol.Required("type"): "outlet_binder/create_appliance"`), and
-    voluptuous Markers hash/compare by their key string, so a second `type`
-    key in the same schema dict would silently overwrite the discriminator
-    entry rather than raising -- confirmed directly against the installed
-    voluptuous package before writing this.
     """
     db_path = _get_db_path(hass)
     name = msg["name"]
-    appliance_type = msg.get("appliance_type")
+    appliance_type_id = ApplianceTypeId(msg["appliance_type_id"])
     description = msg.get("description")
+    socket_count = msg["socket_count"]
 
     def _write() -> None:
         with db_connection(db_path) as conn:
             device_ops.create_appliance(
                 conn,
                 name=name,
-                appliance_type=appliance_type,
+                appliance_type_id=appliance_type_id,
                 description=description,
+                socket_count=socket_count,
+                now=_now(),
+            )
+
+    await _run_write(hass, connection, msg, _write)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "outlet_binder/create_appliance_type",
+        vol.Required("name"): NON_BLANK_STR,
+        vol.Optional("has_downstream_sockets", default=False): bool,
+        vol.Optional("is_critical", default=False): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_create_appliance_type(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Create a user-defined Appliance Type (docs/LLD.md §13)."""
+    db_path = _get_db_path(hass)
+    name = msg["name"]
+    has_downstream_sockets = msg["has_downstream_sockets"]
+    is_critical = msg["is_critical"]
+
+    def _write() -> None:
+        with db_connection(db_path) as conn:
+            appliance_type_ops.create_appliance_type(
+                conn,
+                name=name,
+                has_downstream_sockets=has_downstream_sockets,
+                is_critical=is_critical,
                 now=_now(),
             )
 
@@ -1168,6 +1201,147 @@ async def handle_unassign_co_from_co_socket(
 
 @websocket_api.websocket_command(
     {
+        vol.Required("type"): "outlet_binder/assign_appliance_to_appliance_socket",
+        vol.Required("appliance_id"): str,
+        vol.Required("appliance_socket_id"): str,
+        vol.Optional("continue_group"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_assign_appliance_to_appliance_socket(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Stage plugging an Appliance into a numbered dumb socket of a multi-socket
+    Appliance (#815) -- see handle_create_plugged_into for the staging/validation
+    contract. Loops are refused at replay and at commit.
+    """
+    db_path = _get_db_path(hass)
+    immediate = _get_immediate(hass)
+    ob_version = _get_ob_version(hass)
+
+    def _write() -> None:
+        with db_connection(db_path) as conn:
+            _append_and_maybe_commit(
+                conn,
+                immediate=immediate,
+                ob_version=ob_version,
+                command="assign_appliance_to_appliance_socket",
+                payload={
+                    "appliance_id": msg["appliance_id"],
+                    "appliance_socket_id": msg["appliance_socket_id"],
+                },
+                now=_now(),
+                continue_group=msg.get("continue_group", False),
+            )
+
+    await _run_write(hass, connection, msg, _write)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "outlet_binder/unassign_appliance_from_appliance_socket",
+        vol.Required("appliance_id"): str,
+        vol.Optional("continue_group"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_unassign_appliance_from_appliance_socket(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Stage unplugging an Appliance from the socket of another Appliance (#815)."""
+    db_path = _get_db_path(hass)
+    immediate = _get_immediate(hass)
+    ob_version = _get_ob_version(hass)
+
+    def _write() -> None:
+        with db_connection(db_path) as conn:
+            _append_and_maybe_commit(
+                conn,
+                immediate=immediate,
+                ob_version=ob_version,
+                command="unassign_appliance_from_appliance_socket",
+                payload={"appliance_id": msg["appliance_id"]},
+                now=_now(),
+                continue_group=msg.get("continue_group", False),
+            )
+
+    await _run_write(hass, connection, msg, _write)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "outlet_binder/assign_co_to_appliance_socket",
+        vol.Required("co_id"): str,
+        vol.Required("appliance_socket_id"): str,
+        vol.Optional("continue_group"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_assign_co_to_appliance_socket(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Stage plugging a PCO into a numbered dumb socket of a multi-socket
+    Appliance (#815). Loops and fixed devices are refused at replay and at commit.
+    """
+    db_path = _get_db_path(hass)
+    immediate = _get_immediate(hass)
+    ob_version = _get_ob_version(hass)
+
+    def _write() -> None:
+        with db_connection(db_path) as conn:
+            _append_and_maybe_commit(
+                conn,
+                immediate=immediate,
+                ob_version=ob_version,
+                command="assign_co_to_appliance_socket",
+                payload={
+                    "co_id": msg["co_id"],
+                    "appliance_socket_id": msg["appliance_socket_id"],
+                },
+                now=_now(),
+                continue_group=msg.get("continue_group", False),
+            )
+
+    await _run_write(hass, connection, msg, _write)
+
+
+@websocket_api.websocket_command(
+    {
+        vol.Required("type"): "outlet_binder/unassign_co_from_appliance_socket",
+        vol.Required("co_id"): str,
+        vol.Optional("continue_group"): bool,
+    }
+)
+@websocket_api.require_admin
+@websocket_api.async_response
+async def handle_unassign_co_from_appliance_socket(
+    hass: HomeAssistant, connection: websocket_api.ActiveConnection, msg: dict[str, Any]
+) -> None:
+    """Stage unplugging a PCO from the socket of an Appliance (#815)."""
+    db_path = _get_db_path(hass)
+    immediate = _get_immediate(hass)
+    ob_version = _get_ob_version(hass)
+
+    def _write() -> None:
+        with db_connection(db_path) as conn:
+            _append_and_maybe_commit(
+                conn,
+                immediate=immediate,
+                ob_version=ob_version,
+                command="unassign_co_from_appliance_socket",
+                payload={"co_id": msg["co_id"]},
+                now=_now(),
+                continue_group=msg.get("continue_group", False),
+            )
+
+    await _run_write(hass, connection, msg, _write)
+
+
+@websocket_api.websocket_command(
+    {
         vol.Required("type"): "outlet_binder/update_uo",
         vol.Required("uo_id"): str,
         vol.Required("name"): NON_BLANK_STR,
@@ -1221,8 +1395,9 @@ async def handle_update_uo(
         vol.Required("type"): "outlet_binder/update_appliance",
         vol.Required("appliance_id"): str,
         vol.Required("name"): NON_BLANK_STR,
-        vol.Required("appliance_type"): vol.Any(str, None),
+        vol.Required("appliance_type_id"): NON_BLANK_STR,
         vol.Required("description"): vol.Any(str, None),
+        vol.Required("socket_count"): STRICT_INT,
     }
 )
 @websocket_api.require_admin
@@ -1232,19 +1407,18 @@ async def handle_update_appliance(
 ) -> None:
     """Update an Appliance's editable fields (docs/LLD.md §13), following
     create_uo's precedent: admin-gated, errors mapped by
-    _run_write, bare ack. `appliance_type`, not `type`, for the same reason
-    as create_appliance -- the schema's own discriminator key is "type".
+    _run_write, bare ack.
 
-    `appliance_type`/`description` are `vol.Required` (nullable, not
-    optional) so an omitted field cannot silently clear the column -- see
-    #214. Send the current value to leave it unchanged, or explicit `null`
-    to clear it.
+    `description` is `vol.Required` (nullable, not optional) so an omitted
+    field cannot silently clear the column -- see #214. Send the current
+    value to leave it unchanged, or explicit `null` to clear it.
     """
     db_path = _get_db_path(hass)
     appliance_id = ApplianceId(DeviceId(msg["appliance_id"]))
     name = msg["name"]
-    appliance_type = msg["appliance_type"]
+    appliance_type_id = ApplianceTypeId(msg["appliance_type_id"])
     description = msg["description"]
+    socket_count = msg["socket_count"]
 
     def _write() -> None:
         with db_connection(db_path) as conn:
@@ -1252,8 +1426,9 @@ async def handle_update_appliance(
                 conn,
                 appliance_id=appliance_id,
                 name=name,
-                appliance_type=appliance_type,
+                appliance_type_id=appliance_type_id,
                 description=description,
+                socket_count=socket_count,
                 now=_now(),
             )
 
@@ -1533,6 +1708,7 @@ async def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, handle_discover_cos)
     websocket_api.async_register_command(hass, handle_create_uo)
     websocket_api.async_register_command(hass, handle_create_appliance)
+    websocket_api.async_register_command(hass, handle_create_appliance_type)
     websocket_api.async_register_command(hass, handle_create_plugged_into)
     websocket_api.async_register_command(hass, handle_unplug_plugged_into)
     websocket_api.async_register_command(hass, handle_assign_co_to_uo)
@@ -1541,6 +1717,10 @@ async def async_register_websocket_commands(hass: HomeAssistant) -> None:
     websocket_api.async_register_command(hass, handle_unassign_co_from_uo)
     websocket_api.async_register_command(hass, handle_assign_co_to_co_socket)
     websocket_api.async_register_command(hass, handle_unassign_co_from_co_socket)
+    websocket_api.async_register_command(hass, handle_assign_appliance_to_appliance_socket)
+    websocket_api.async_register_command(hass, handle_unassign_appliance_from_appliance_socket)
+    websocket_api.async_register_command(hass, handle_assign_co_to_appliance_socket)
+    websocket_api.async_register_command(hass, handle_unassign_co_from_appliance_socket)
     websocket_api.async_register_command(hass, handle_update_uo)
     websocket_api.async_register_command(hass, handle_update_appliance)
     websocket_api.async_register_command(hass, handle_update_co)

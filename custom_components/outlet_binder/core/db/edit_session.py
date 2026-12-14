@@ -39,7 +39,8 @@ connection" db/session.py exists to gate either.
 The staged commands do not fail the same way (settled per command,
 docs/LLD.md, the write commands' error mapping): the ones that plug
 (create_plugged_into, assign_co_to_uo, assign_co_to_co_socket,
-assign_appliance_to_uo) raise NotFoundError when either end is
+assign_appliance_to_uo, assign_appliance_to_appliance_socket,
+assign_co_to_appliance_socket) raise NotFoundError when either end is
 missing; the ones that unplug are idempotent no-ops on a stale id. So a
 staged entry whose target was deleted by a later immediate write fails replay in one direction and
 silently succeeds in the other.
@@ -106,10 +107,14 @@ from .operations.errors import FixedDeviceError, LoopError, NotFoundError
 from .operations.plug import (
     assign_co_to_uo,
     create_plugged_into,
+    plug_appliance_into_appliance_socket,
     plug_appliance_into_uo,
+    plug_co_into_appliance_socket,
     plug_co_into_co_socket,
     unassign_co_from_uo,
+    unplug_appliance_from_appliance_socket,
     unplug_appliance_from_uo,
+    unplug_co_from_appliance_socket,
     unplug_co_from_co_socket,
     unplug_plugged_into,
 )
@@ -126,6 +131,10 @@ EditCommand = Literal[
     "unassign_co_from_co_socket",
     "assign_appliance_to_uo",
     "unassign_appliance_from_uo",
+    "assign_appliance_to_appliance_socket",
+    "unassign_appliance_from_appliance_socket",
+    "assign_co_to_appliance_socket",
+    "unassign_co_from_appliance_socket",
 ]
 
 # The fixed payload vocabulary (#189's issue body): each staged command
@@ -141,6 +150,10 @@ REQUIRED_KEYS: dict[EditCommand, frozenset[str]] = {
     "unassign_co_from_co_socket": frozenset({"co_id"}),
     "assign_appliance_to_uo": frozenset({"appliance_id", "uo_id"}),
     "unassign_appliance_from_uo": frozenset({"appliance_id"}),
+    "assign_appliance_to_appliance_socket": frozenset({"appliance_id", "appliance_socket_id"}),
+    "unassign_appliance_from_appliance_socket": frozenset({"appliance_id"}),
+    "assign_co_to_appliance_socket": frozenset({"co_id", "appliance_socket_id"}),
+    "unassign_co_from_appliance_socket": frozenset({"co_id"}),
 }
 
 
@@ -225,6 +238,42 @@ def _dispatch_unassign_appliance_from_uo(
     )
 
 
+def _dispatch_assign_appliance_to_appliance_socket(
+    conn: sqlite3.Connection, *, payload: dict[str, str], now: Timestamp
+) -> None:
+    plug_appliance_into_appliance_socket(
+        conn,
+        appliance_id=ApplianceId(DeviceId(payload["appliance_id"])),
+        socket_id=SocketId(payload["appliance_socket_id"]),
+        now=now,
+    )
+
+
+def _dispatch_unassign_appliance_from_appliance_socket(
+    conn: sqlite3.Connection, *, payload: dict[str, str], now: Timestamp
+) -> None:
+    unplug_appliance_from_appliance_socket(
+        conn, appliance_id=ApplianceId(DeviceId(payload["appliance_id"])), now=now
+    )
+
+
+def _dispatch_assign_co_to_appliance_socket(
+    conn: sqlite3.Connection, *, payload: dict[str, str], now: Timestamp
+) -> None:
+    plug_co_into_appliance_socket(
+        conn,
+        co_id=CoId(DeviceId(payload["co_id"])),
+        socket_id=SocketId(payload["appliance_socket_id"]),
+        now=now,
+    )
+
+
+def _dispatch_unassign_co_from_appliance_socket(
+    conn: sqlite3.Connection, *, payload: dict[str, str], now: Timestamp
+) -> None:
+    unplug_co_from_appliance_socket(conn, co_id=CoId(DeviceId(payload["co_id"])), now=now)
+
+
 # Not named `execute` -- tests/test_sql_layer_guard.py's
 # test_no_sql_execution_outside_db_sql matches the attribute name on any
 # receiver, not just sqlite3.Connection.
@@ -237,6 +286,10 @@ _DISPATCH_TABLE: dict[EditCommand, _DispatchHandler] = {
     "unassign_co_from_co_socket": _dispatch_unassign_co_from_co_socket,
     "assign_appliance_to_uo": _dispatch_assign_appliance_to_uo,
     "unassign_appliance_from_uo": _dispatch_unassign_appliance_from_uo,
+    "assign_appliance_to_appliance_socket": _dispatch_assign_appliance_to_appliance_socket,
+    "unassign_appliance_from_appliance_socket": _dispatch_unassign_appliance_from_appliance_socket,
+    "assign_co_to_appliance_socket": _dispatch_assign_co_to_appliance_socket,
+    "unassign_co_from_appliance_socket": _dispatch_unassign_co_from_appliance_socket,
 }
 
 
@@ -555,9 +608,18 @@ def _entry_wire(entry: EditLogEntry) -> dict[str, Any]:
 # near-identical _diff_map calls -- see _diff_map's own docstring for why
 # the comparison covers these fields, not the whole row.
 _DIFF_SPECS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("appliances", "appliance_id", ("plugged_into_co_socket_id", "uo_id")),
+    (
+        "appliances",
+        "appliance_id",
+        ("plugged_into_co_socket_id", "plugged_into_appliance_socket_id", "uo_id"),
+    ),
     ("co_sockets", "co_socket_id", ("plugged_into_appliance_id", "occupant_device_id")),
-    ("cos", "co_id", ("uo_id", "plugged_into_co_socket_id")),
+    (
+        "appliance_sockets",
+        "appliance_socket_id",
+        ("plugged_into_appliance_id", "occupant_device_id"),
+    ),
+    ("cos", "co_id", ("uo_id", "plugged_into_co_socket_id", "plugged_into_appliance_socket_id")),
 )
 
 

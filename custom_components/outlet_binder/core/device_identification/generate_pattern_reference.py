@@ -24,11 +24,24 @@ Run manually after a schema change to regenerate the table in place:
 """
 
 import re
+from collections import deque
+from collections.abc import Sequence
 from pathlib import Path
+from typing import NamedTuple
 
 from homeassistant.util.yaml import load_yaml_dict
 
 from .pattern_loader import PATTERN_SCHEMA_PATH, PATTERNS_DIR
+
+
+class _FieldRow(NamedTuple):
+    """One row of a generated pattern-reference table."""
+
+    key: str
+    type_text: str
+    required: str
+    meaning: str
+
 
 # Imported (not redefined) from pattern_loader.py: a second, independent
 # path constant here is exactly the drift risk #372 exists to eliminate for
@@ -89,18 +102,18 @@ def all_referenced_defs(schema: dict, defs: dict) -> list[str]:
     order, so the table documents exactly what this schema uses, and
     deterministically."""
     ordered: list[str] = []
-    queue = list(_direct_refs(schema))
+    queue = deque(_direct_refs(schema))
     while queue:
-        name = queue.pop(0)
+        name = queue.popleft()
         if name in ordered:
             continue
         ordered.append(name)
-        queue += [n for n in _direct_refs(defs[name]) if n not in ordered]
+        queue.extend(n for n in _direct_refs(defs[name]) if n not in ordered)
     return ordered
 
 
-def rows_for_object(schema: dict, *, prefix: str = "") -> list[tuple[str, str, str, str]]:
-    """One (key, type, required, meaning) row per key in schema's own
+def rows_for_object(schema: dict, *, prefix: str = "") -> list[_FieldRow]:
+    """One `_FieldRow` per key in schema's own
     properties, recursing into a nested object that ISN'T a $ref (its
     keys are inlined here, dotted under prefix, since they only ever
     mean one thing in this one place -- e.g. sockets.count). A $ref
@@ -109,7 +122,7 @@ def rows_for_object(schema: dict, *, prefix: str = "") -> list[tuple[str, str, s
     all_referenced_defs), documented once rather than inlined at every
     place that references it."""
     required = set(schema.get("required", ()))
-    rows = []
+    rows: list[_FieldRow] = []
     for name, subschema in schema.get("properties", {}).items():
         key = f"{prefix}.{name}" if prefix else name
         is_required = "required" if name in required else "optional"
@@ -119,16 +132,20 @@ def rows_for_object(schema: dict, *, prefix: str = "") -> list[tuple[str, str, s
         grouped_ref = _grouped_item_ref(subschema)
         if ref is not None:
             def_name = ref.rsplit("/", 1)[-1]
-            rows.append((f"`{key}`", f"[{def_name}](#{def_name})", is_required, description))
+            rows.append(
+                _FieldRow(f"`{key}`", f"[{def_name}](#{def_name})", is_required, description)
+            )
         elif item_ref is not None:
             def_name = item_ref.rsplit("/", 1)[-1]
             rows.append(
-                (f"`{key}`", f"list of [{def_name}](#{def_name})", is_required, description)
+                _FieldRow(
+                    f"`{key}`", f"list of [{def_name}](#{def_name})", is_required, description
+                )
             )
         elif grouped_ref is not None:
             def_name = grouped_ref.rsplit("/", 1)[-1]
             rows.append(
-                (
+                _FieldRow(
                     f"`{key}`",
                     f"object of lists of [{def_name}](#{def_name})",
                     is_required,
@@ -136,14 +153,14 @@ def rows_for_object(schema: dict, *, prefix: str = "") -> list[tuple[str, str, s
                 )
             )
         elif subschema.get("type") == "object":
-            rows.append((f"`{key}`", "object", is_required, description))
+            rows.append(_FieldRow(f"`{key}`", "object", is_required, description))
             rows += rows_for_object(subschema, prefix=key)
         else:
-            rows.append((f"`{key}`", type_label(subschema), is_required, description))
+            rows.append(_FieldRow(f"`{key}`", type_label(subschema), is_required, description))
     return rows
 
 
-def render_table(rows: list[tuple[str, str, str, str]]) -> str:
+def render_table(rows: Sequence[tuple[str, str, str, str]]) -> str:
     lines = ["| Key | Type | Required | Meaning |", "| --- | --- | --- | --- |"]
     lines += [
         f"| {key} | {type_text} | {required} | {meaning} |"
@@ -154,8 +171,7 @@ def render_table(rows: list[tuple[str, str, str, str]]) -> str:
 
 def render_generated_region() -> str:
     """The full new content for the marker interior -- pure (only reads
-    the two schema files, no README I/O), so it can be unit-tested
-    directly."""
+    the schema file, no README I/O), so it can be unit-tested directly."""
     pattern_schema = load_yaml_dict(PATTERN_SCHEMA_PATH)
     defs = pattern_schema.get("$defs", {})
 

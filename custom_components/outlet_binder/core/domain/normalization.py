@@ -1,6 +1,6 @@
-"""Mirrors, in Python, the two normalising expressions the schema's
-generated columns compute in SQL (db/sql/devices.py's `name_norm`/
-`type_norm` -- issue #185).
+"""Mirrors, in Python, the normalising expressions the schema's
+generated columns compute in SQL (`devices.name_norm` and
+`appliance_types.name_norm`).
 
 SQLite's `lower()` only lowercases ASCII A-Z, leaving every other
 character untouched. Python's `str.lower()`/`.casefold()` are
@@ -29,7 +29,10 @@ def normalize_name(name: str) -> str:
     return _ascii_lower(name.replace(" ", "_"))
 
 
-def normalize_type(type_: str | None) -> str:
-    """Mirrors `lower(coalesce(type,''))` -- unifies `NULL` and `""` so two
-    untyped Appliances collide, matching the panel's `blankToNull`."""
-    return _ascii_lower(type_ or "")
+def normalize_appliance_type_name(name: str) -> str:
+    """Mirrors `lower(name)` on `appliance_types.name_norm`.
+
+    `appliance_types.name` is constrained to already be non-empty and
+    trimmed at the table level, so normalization is ASCII-only lowercasing.
+    """
+    return _ascii_lower(name)

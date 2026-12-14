@@ -71,15 +71,21 @@ CoId = NewType("CoId", DeviceId)
 ApplianceId = NewType("ApplianceId", DeviceId)
 
 # The prefix an app-generated id carries for its kind. A CO's id is HA's raw
-# registry id and has none. The database `CHECK`s on `devices` and `sockets`
-# spell these out literally (core/db/sql/migrations/m0001_initial.py), and
+# registry id and has none. The database `CHECK`s on `devices`, `sockets` and
+# `appliance_types` spell these out literally
+# (core/db/sql/migrations/m0001_initial.py, m0002_appliance_types.py), and
 # tests/test_devices_schema_constraints.py fails if the two drift.
 UO_ID_PREFIX = "uo_"
 APPLIANCE_ID_PREFIX = "ap_"
 DUMB_SOCKET_ID_PREFIX = "sk_"
+APPLIANCE_TYPE_ID_PREFIX = "at_"
 
 # A socket belongs to a device. Separate from `DeviceId` on purpose.
 SocketId = NewType("SocketId", str)
+
+# An Appliance Type from the `appliance_types` vocabulary. Separate from
+# `DeviceId` and `SocketId` on purpose.
+ApplianceTypeId = NewType("ApplianceTypeId", str)
 
 # Not an identifier -- nothing above names a *thing*, this names a *when*.
 # It closes the same class of mistake for the one remaining bare-`str`

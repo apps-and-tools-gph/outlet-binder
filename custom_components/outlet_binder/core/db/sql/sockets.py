@@ -96,6 +96,20 @@ def update_fields(
     )
 
 
+def update_position_and_alias(
+    conn: sqlite3.Connection,
+    *,
+    socket_id: SocketId,
+    position: int,
+    alias: str,
+) -> None:
+    """Reposition a socket and sync its label during an Appliance socket resize."""
+    conn.execute(
+        "UPDATE sockets SET position = :position, alias = :alias WHERE socket_id = :socket_id",
+        {"socket_id": socket_id, "position": position, "alias": alias},
+    )
+
+
 def delete(conn: sqlite3.Connection, socket_id: SocketId) -> None:
     """Remove one socket. A plug in it would be set to `NULL` by the foreign
     key, so the caller removes only free ones."""

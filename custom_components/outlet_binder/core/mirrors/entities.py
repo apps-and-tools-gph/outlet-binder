@@ -24,6 +24,7 @@ source renamed in HA still receives it before the next sync.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from enum import StrEnum
 from math import isfinite
 from typing import Any
 
@@ -93,6 +94,20 @@ def _as_reported(raw: str) -> float | None:
 def _is_on(state: State) -> bool | None:
     """An on/off source's value: None for `unknown`, which is no value."""
     return None if state.state == STATE_UNKNOWN else state.state == "on"
+
+
+def _is_numeric_sensor(
+    *,
+    device_class: SensorDeviceClass | None,
+    unit: object,
+    state_class: SensorStateClass | None,
+) -> bool:
+    """Whether HA expects a numeric native_value for a sensor with these metadata fields."""
+    return (
+        unit is not None
+        or state_class is not None
+        or (device_class is not None and device_class not in NON_NUMERIC_DEVICE_CLASSES)
+    )
 
 
 class MirrorEntity(Entity):
@@ -211,9 +226,9 @@ class MirrorSensor(MirrorEntity, SensorEntity):
         self._attr_native_value = self._value(
             state.state,
             device_class=device_class,
-            numeric=unit is not None
-            or state_class is not None
-            or (device_class is not None and device_class not in NON_NUMERIC_DEVICE_CLASSES),
+            numeric=_is_numeric_sensor(
+                device_class=device_class, unit=unit, state_class=state_class
+            ),
         )
 
     def _value(self, raw: str, *, device_class: SensorDeviceClass | None, numeric: bool) -> Any:
@@ -229,24 +244,30 @@ class MirrorSensor(MirrorEntity, SensorEntity):
         return raw
 
 
-class MirrorBinarySensor(MirrorEntity, BinarySensorEntity):
+class _OnOffMirror[DeviceClassT: StrEnum](MirrorEntity):
+    """Shared state copy for on/off mirrors (`binary_sensor` and `switch`)."""
+
+    _device_class_enum: type[DeviceClassT]
+    _attr_device_class: DeviceClassT | None
+    _attr_is_on: bool | None
+
     def _copy(self, state: State) -> None:
         self._attr_device_class = try_parse_enum(
-            BinarySensorDeviceClass, state.attributes.get(ATTR_DEVICE_CLASS)
+            self._device_class_enum, state.attributes.get(ATTR_DEVICE_CLASS)
         )
         self._attr_is_on = _is_on(state)
 
 
-class MirrorSwitch(MirrorEntity, SwitchEntity):
+class MirrorBinarySensor(_OnOffMirror[BinarySensorDeviceClass], BinarySensorEntity):
+    _device_class_enum = BinarySensorDeviceClass
+
+
+class MirrorSwitch(_OnOffMirror[SwitchDeviceClass], SwitchEntity):
     """A switch facility, and the socket's own on/off. Forwards through
     `homeassistant.turn_on`/`turn_off`, which any domain answers, so a socket
     whose on/off is a light still works."""
 
-    def _copy(self, state: State) -> None:
-        self._attr_device_class = try_parse_enum(
-            SwitchDeviceClass, state.attributes.get(ATTR_DEVICE_CLASS)
-        )
-        self._attr_is_on = _is_on(state)
+    _device_class_enum = SwitchDeviceClass
 
     async def async_turn_on(self, **kwargs: Any) -> None:
         await self._async_forward("homeassistant", "turn_on", {})

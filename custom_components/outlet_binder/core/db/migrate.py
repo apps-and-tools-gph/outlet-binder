@@ -33,6 +33,7 @@ db/session.py's `connect` has them on again.
 import shutil
 import sqlite3
 from collections.abc import Sequence
+from contextlib import closing
 from pathlib import Path
 
 from .schema import MIGRATIONS, Migration
@@ -75,15 +76,11 @@ def _write_backup(db_path: Path) -> None:
     export/restore feature from docs/LLD.md §14 (separate, later work) — it
     exists only so a failed migration can be undone automatically.
     """
-    backup_conn = sqlite3.connect(_backup_path(db_path))
-    try:
-        source_conn = sqlite3.connect(db_path)
-        try:
-            source_conn.backup(backup_conn)
-        finally:
-            source_conn.close()
-    finally:
-        backup_conn.close()
+    with (
+        closing(sqlite3.connect(_backup_path(db_path))) as backup_conn,
+        closing(sqlite3.connect(db_path)) as source_conn,
+    ):
+        source_conn.backup(backup_conn)
 
 
 def _restore_backup(db_path: Path) -> None:

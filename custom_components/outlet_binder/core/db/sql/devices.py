@@ -24,6 +24,7 @@ from ...domain.identifiers import (
     APPLIANCE_ID_PREFIX,
     UO_ID_PREFIX,
     ApplianceId,
+    ApplianceTypeId,
     CoId,
     DeviceId,
     HaAreaId,
@@ -35,7 +36,7 @@ from ...domain.models import Device, DeviceType
 
 # The columns every SELECT below names, in the order `_to_device` reads them.
 _COLUMNS = (
-    "device_id, device_name, device_type, has_plug, appliance_type, description,"
+    "device_id, device_name, device_type, has_plug, appliance_type_id, description,"
     " ha_area_id, location_note, all_on_off_entity_registry_id,"
     " plugged_into_socket_id, created_at, updated_at"
 )
@@ -75,7 +76,7 @@ def _to_device(row: sqlite3.Row) -> Device:
         device_name=row["device_name"],
         device_type=DeviceType(row["device_type"]),
         has_plug=bool(row["has_plug"]),
-        appliance_type=row["appliance_type"],
+        appliance_type_id=row["appliance_type_id"],
         description=row["description"],
         ha_area_id=row["ha_area_id"],
         location_note=row["location_note"],
@@ -128,10 +129,10 @@ def list_occupied_socket_ids(conn: sqlite3.Connection) -> set[SocketId]:
 def insert(conn: sqlite3.Connection, device: Device) -> None:
     conn.execute(
         "INSERT INTO devices"
-        " (device_id, device_name, device_type, has_plug, appliance_type, description,"
+        " (device_id, device_name, device_type, has_plug, appliance_type_id, description,"
         "  ha_area_id, location_note, all_on_off_entity_registry_id,"
         "  plugged_into_socket_id, created_at, updated_at)"
-        " VALUES (:device_id, :device_name, :device_type, :has_plug, :appliance_type,"
+        " VALUES (:device_id, :device_name, :device_type, :has_plug, :appliance_type_id,"
         " :description,"
         " :ha_area_id, :location_note, :all_on_off_entity_registry_id,"
         " :plugged_into_socket_id, :created_at, :updated_at)",
@@ -140,7 +141,7 @@ def insert(conn: sqlite3.Connection, device: Device) -> None:
             "device_name": device.device_name,
             "device_type": device.device_type,
             "has_plug": int(device.has_plug),
-            "appliance_type": device.appliance_type,
+            "appliance_type_id": device.appliance_type_id,
             "description": device.description,
             "ha_area_id": device.ha_area_id,
             "location_note": device.location_note,
@@ -182,18 +183,18 @@ def update_appliance_fields(
     *,
     device_id: ApplianceId,
     name: str,
-    appliance_type: str | None,
+    appliance_type_id: ApplianceTypeId,
     description: str | None,
     now: Timestamp,
 ) -> None:
     conn.execute(
-        "UPDATE devices SET device_name = :name, appliance_type = :appliance_type,"
+        "UPDATE devices SET device_name = :name, appliance_type_id = :appliance_type_id,"
         " description = :description, updated_at = :now"
         " WHERE device_id = :device_id",
         {
             "device_id": device_id,
             "name": name,
-            "appliance_type": appliance_type,
+            "appliance_type_id": appliance_type_id,
             "description": description,
             "now": now,
         },
@@ -236,39 +237,6 @@ _PROBE_IDS: dict[DeviceType, DeviceId] = {
 }
 
 
-def _probe(
-    conn: sqlite3.Connection,
-    *,
-    device_type: DeviceType,
-    name: str,
-    appliance_type: str | None,
-    column: str,
-) -> str:
-    probe_id = _PROBE_IDS[device_type]
-    insert(
-        conn,
-        Device(
-            device_id=probe_id,
-            device_name=name,
-            device_type=device_type,
-            has_plug=device_type is not DeviceType.UO,
-            appliance_type=appliance_type,
-            description=None,
-            ha_area_id=None,
-            location_note=None,
-            all_on_off_entity_registry_id=None,
-            plugged_into_socket_id=None,
-            created_at=Timestamp("t"),
-            updated_at=Timestamp("t"),
-        ),
-    )
-    row = conn.execute(
-        "SELECT " + column + " FROM devices WHERE device_id = ?", (probe_id,)
-    ).fetchone()
-    delete(conn, probe_id)
-    return row[0]
-
-
 def name_norm_sql(conn: sqlite3.Connection, name: str, *, device_type: DeviceType) -> str:
     """The real `name_norm` generated column's computed value, read off a
     throwaway probe row of the given kind inserted via `insert()` above --
@@ -282,15 +250,26 @@ def name_norm_sql(conn: sqlite3.Connection, name: str, *, device_type: DeviceTyp
     the probe id or colliding on the name -- true of the fresh, empty `conn`
     fixture this is called against, not asserted here.
     """
-    return _probe(conn, device_type=device_type, name=name, appliance_type=None, column="name_norm")
-
-
-def type_norm_sql(conn: sqlite3.Connection, type_: str | None) -> str:
-    """As `name_norm_sql` above, for `type_norm` (an Appliance-only column)."""
-    return _probe(
+    probe_id = _PROBE_IDS[device_type]
+    insert(
         conn,
-        device_type=DeviceType.APPLIANCE,
-        name="probe",
-        appliance_type=type_,
-        column="type_norm",
+        Device(
+            device_id=probe_id,
+            device_name=name,
+            device_type=device_type,
+            has_plug=device_type is not DeviceType.UO,
+            appliance_type_id=(
+                ApplianceTypeId("at_other") if device_type is DeviceType.APPLIANCE else None
+            ),
+            description=None,
+            ha_area_id=None,
+            location_note=None,
+            all_on_off_entity_registry_id=None,
+            plugged_into_socket_id=None,
+            created_at=Timestamp("t"),
+            updated_at=Timestamp("t"),
+        ),
     )
+    row = conn.execute("SELECT name_norm FROM devices WHERE device_id = ?", (probe_id,)).fetchone()
+    delete(conn, probe_id)
+    return row[0]

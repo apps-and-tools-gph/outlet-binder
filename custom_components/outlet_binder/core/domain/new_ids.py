@@ -15,9 +15,11 @@ from collections.abc import Sequence
 
 from .identifiers import (
     APPLIANCE_ID_PREFIX,
+    APPLIANCE_TYPE_ID_PREFIX,
     DUMB_SOCKET_ID_PREFIX,
     UO_ID_PREFIX,
     ApplianceId,
+    ApplianceTypeId,
     DeviceId,
     SocketId,
     UoId,
@@ -37,6 +39,10 @@ def mint_appliance_id() -> ApplianceId:
     return ApplianceId(DeviceId(f"{APPLIANCE_ID_PREFIX}{uuid.uuid4()}"))
 
 
+def mint_appliance_type_id() -> ApplianceTypeId:
+    return ApplianceTypeId(f"{APPLIANCE_TYPE_ID_PREFIX}{uuid.uuid4()}")
+
+
 def new_dumb_socket(*, device_id: DeviceId, position: int) -> Socket:
     """A dumb socket on `device_id`. Its alias and position carry no meaning
     -- dumb sockets are interchangeable and the panel shows only a count --
@@ -46,6 +52,20 @@ def new_dumb_socket(*, device_id: DeviceId, position: int) -> Socket:
         device_id=device_id,
         is_smart=False,
         alias=f"Socket {position}",
+        socket_type=None,
+        position=position,
+        physical_position=None,
+        monitoring_entity_registry_id=None,
+    )
+
+
+def new_appliance_socket(*, device_id: DeviceId, position: int) -> Socket:
+    """A dumb numbered socket on a multi-socket Appliance (`position` 1..N)."""
+    return Socket(
+        socket_id=SocketId(f"{DUMB_SOCKET_ID_PREFIX}{uuid.uuid4()}"),
+        device_id=device_id,
+        is_smart=False,
+        alias=str(position),
         socket_type=None,
         position=position,
         physical_position=None,

@@ -13,7 +13,14 @@ the statements that produce them.
 from dataclasses import dataclass
 from enum import StrEnum
 
-from .identifiers import DeviceId, HaAreaId, HaEntityRegistryId, SocketId, Timestamp
+from .identifiers import (
+    ApplianceTypeId,
+    DeviceId,
+    HaAreaId,
+    HaEntityRegistryId,
+    SocketId,
+    Timestamp,
+)
 
 
 class DeviceType(StrEnum):
@@ -26,6 +33,19 @@ class DeviceType(StrEnum):
 
 
 @dataclass(frozen=True)
+class ApplianceType:
+    """One row of `appliance_types`: a first-class Appliance Type with traits."""
+
+    appliance_type_id: ApplianceTypeId
+    name: str
+    is_system: bool
+    has_downstream_sockets: bool
+    is_critical: bool
+    created_at: Timestamp
+    updated_at: Timestamp
+
+
+@dataclass(frozen=True)
 class Device:
     """One row of `devices`: an Unmanaged Outlet, a CO or an Appliance.
 
@@ -33,17 +53,17 @@ class Device:
     never does and an Appliance always does; a CO is portable (it does) or
     fixed in place (it does not), as its pattern's kind says. Only a device
     with a plug can have `plugged_into_socket_id`, the one connection between
-    things: the socket this device's plug is in, or `None`. `appliance_type`
-    and `description` are set only on an Appliance, and
-    `all_on_off_entity_registry_id` only on a CO. The area and the note are
-    two independent columns.
+    things: the socket this device's plug is in, or `None`. `appliance_type_id`
+    and `description` are set only on an Appliance (`appliance_type_id` is
+    required on every Appliance), and `all_on_off_entity_registry_id` only on a
+    CO. The area and the note are two independent columns.
     """
 
     device_id: DeviceId
     device_name: str
     device_type: DeviceType
     has_plug: bool
-    appliance_type: str | None
+    appliance_type_id: ApplianceTypeId | None
     description: str | None
     ha_area_id: HaAreaId | None
     location_note: str | None

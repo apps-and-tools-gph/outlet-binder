@@ -21,7 +21,7 @@ import sqlite3
 from collections.abc import Callable
 from dataclasses import dataclass
 
-from .sql.migrations import m0001_initial, sql_step
+from .sql.migrations import m0001_initial, m0002_appliance_types, sql_step
 
 type MigrationStep = Callable[[sqlite3.Connection], None]
 
@@ -48,4 +48,14 @@ _MIGRATION_1_INITIAL_SCHEMA: Migration = Migration(
     steps=tuple(sql_step(statement) for statement in m0001_initial.STATEMENTS),
 )
 
-MIGRATIONS: tuple[Migration, ...] = (_MIGRATION_1_INITIAL_SCHEMA,)
+_MIGRATION_2_APPLIANCE_TYPES: Migration = Migration(
+    version=2,
+    steps=(
+        *(sql_step(statement) for statement in m0002_appliance_types.PRE_STATEMENTS),
+        m0002_appliance_types.seed_and_migrate_devices,
+        *(sql_step(statement) for statement in m0002_appliance_types.POST_STATEMENTS),
+    ),
+    rebuilds_tables=True,
+)
+
+MIGRATIONS: tuple[Migration, ...] = (_MIGRATION_1_INITIAL_SCHEMA, _MIGRATION_2_APPLIANCE_TYPES)

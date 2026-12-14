@@ -95,11 +95,12 @@ def facilities_by_socket(
         host = device_registry.async_get(co_of.get(socket_id, ""))
         # A CO's device is never a `ChildDeviceEntry`, which has no model. The
         # On/Off needs neither the device nor a pattern, so losing one leaves it.
-        if not isinstance(host, dr.DeviceEntry):
-            found[socket_id] = on_off_only(_registry_entity(on_off), standard)
-            continue
-        pattern = next(iter(fitting_patterns(hass, host, patterns)), None)
-        if pattern is None:
+        pattern = (
+            next(iter(fitting_patterns(hass, host, patterns)), None)
+            if isinstance(host, dr.DeviceEntry)
+            else None
+        )
+        if not isinstance(host, dr.DeviceEntry) or pattern is None:
             found[socket_id] = on_off_only(_registry_entity(on_off), standard)
             continue
         found[socket_id] = socket_facilities(

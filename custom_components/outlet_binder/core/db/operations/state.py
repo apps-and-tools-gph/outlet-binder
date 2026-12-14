@@ -7,6 +7,7 @@ from typing import Any
 from ...domain.chain import area_source, effective_area, parent_via_socket
 from ...domain.identifiers import CoId, DeviceId, HaAreaId, SocketId
 from ...domain.models import Device, DeviceType, PlugLogEntry
+from ..sql import appliance_types as appliance_types_sql
 from ..sql import devices as devices_sql
 from ..sql import edit_session as edit_session_sql
 from ..sql import plug_log as plug_log_sql
@@ -41,15 +42,14 @@ def get_full_state(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
 
     V1 read model, per docs/LLD.md §13: one command returns everything, as
     flat lists carrying their own foreign keys (`uo_id` on a CO,
-    `occupant_device_id` on a CO Socket, etc.) rather than a
+    `occupant_device_id` on a CO Socket or Appliance Socket, etc.) rather than a
     server-side-nested tree — the frontend joins by ID. The lists are a
-    projection of `devices` and `sockets` onto the four shapes the frontend
-    knows, and are built here in Python: each is a filter on the owner's
-    kind, which a generic statement would get wrong without any error. A CO
-    plugged into another CO's socket has `uo_id` `None` and
-    `plugged_into_co_socket_id` set; exactly one of the two is set while it
-    is plugged in, and the same holds for an Appliance, which is never given a
-    dumb socket's id as a CO socket. `effective_ha_area_id` is the CO's own area, else the
+    projection of `devices`, `sockets`, and `appliance_types` onto the shapes
+    the frontend knows, and are built here in Python: socket lists are filtered
+    by the owner's kind, which a generic statement would get wrong without any
+    error. A CO or Appliance has at most one of `uo_id`,
+    `plugged_into_co_socket_id`, and `plugged_into_appliance_socket_id` set
+    while plugged in. `effective_ha_area_id` is the device's own area, else the
     nearest one up its chain. `inherited_ha_area_source_id` is the nearest device above the CO
     with an area of its own (its override never counts), or `None`: what clearing the
     override would give.
@@ -64,6 +64,8 @@ def get_full_state(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
     """
     devices = devices_sql.list_all(conn)
     sockets = sockets_sql.list_all(conn)
+    appliance_type_rows = appliance_types_sql.list_all(conn)
+    type_name_by_id = {t.appliance_type_id: t.name for t in appliance_type_rows}
     device_by_id = {device.device_id: device for device in devices}
     owner_by_socket = {socket.socket_id: device_by_id[socket.device_id] for socket in sockets}
     occupant_by_socket = {
@@ -130,6 +132,11 @@ def get_full_state(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
                     if host is not None and host.device_type is DeviceType.CO
                     else None
                 ),
+                "plugged_into_appliance_socket_id": (
+                    device.plugged_into_socket_id
+                    if host is not None and host.device_type is DeviceType.APPLIANCE
+                    else None
+                ),
                 "location_override": _location_override_to_json(device),
                 "effective_ha_area_id": effective_area(
                     device_id=device.device_id, own_area_of=own_area_of, parent_of=parent_of
@@ -147,42 +154,63 @@ def get_full_state(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
         )
 
     co_sockets = []
+    appliance_sockets = []
     for socket in sockets:
-        if owner_by_socket[socket.socket_id].device_type is not DeviceType.CO:
-            continue
+        owner_type = owner_by_socket[socket.socket_id].device_type
         occupant = occupant_by_socket.get(socket.socket_id)
-        co_sockets.append(
-            {
-                "co_socket_id": socket.socket_id,
-                "co_id": socket.device_id,
-                "alias": socket.alias,
-                "socket_type": socket.socket_type,
-                "position": socket.position,
-                "physical_position": socket.physical_position,
-                "monitoring_entity_registry_id": socket.monitoring_entity_registry_id,
-                "plugged_into_appliance_id": (
-                    occupant.device_id
-                    if occupant is not None and occupant.device_type is DeviceType.APPLIANCE
-                    else None
-                ),
-                "occupant_device_id": occupant.device_id if occupant is not None else None,
-            }
+        plugged_appliance_id = (
+            occupant.device_id
+            if occupant is not None and occupant.device_type is DeviceType.APPLIANCE
+            else None
         )
+        occupant_id = occupant.device_id if occupant is not None else None
+        if owner_type is DeviceType.CO:
+            co_sockets.append(
+                {
+                    "co_socket_id": socket.socket_id,
+                    "co_id": socket.device_id,
+                    "alias": socket.alias,
+                    "socket_type": socket.socket_type,
+                    "position": socket.position,
+                    "physical_position": socket.physical_position,
+                    "monitoring_entity_registry_id": socket.monitoring_entity_registry_id,
+                    "plugged_into_appliance_id": plugged_appliance_id,
+                    "occupant_device_id": occupant_id,
+                }
+            )
+        elif owner_type is DeviceType.APPLIANCE:
+            appliance_sockets.append(
+                {
+                    "appliance_socket_id": socket.socket_id,
+                    "appliance_id": socket.device_id,
+                    "position": socket.position,
+                    "plugged_into_appliance_id": plugged_appliance_id,
+                    "occupant_device_id": occupant_id,
+                }
+            )
 
     appliances = []
     for device in devices:
         if device.device_type is not DeviceType.APPLIANCE:
             continue
+        assert device.appliance_type_id is not None  # enforced by schema CHECK
         host = hosting(device)
         appliances.append(
             {
                 "appliance_id": device.device_id,
                 "name": device.device_name,
-                "type": device.appliance_type,
+                "appliance_type_id": device.appliance_type_id,
+                "type": type_name_by_id[device.appliance_type_id],
                 "description": device.description,
+                "socket_count": sockets_owned.get(device.device_id, 0),
                 "plugged_into_co_socket_id": (
                     device.plugged_into_socket_id
                     if host is not None and host.device_type is DeviceType.CO
+                    else None
+                ),
+                "plugged_into_appliance_socket_id": (
+                    device.plugged_into_socket_id
+                    if host is not None and host.device_type is DeviceType.APPLIANCE
                     else None
                 ),
                 "uo_id": (
@@ -190,14 +218,30 @@ def get_full_state(conn: sqlite3.Connection) -> dict[str, list[dict[str, Any]]]:
                     if host is not None and host.device_type is DeviceType.UO
                     else None
                 ),
+                "effective_ha_area_id": effective_area(
+                    device_id=device.device_id, own_area_of=own_area_of, parent_of=parent_of
+                ),
             }
         )
+
+    appliance_types = [
+        {
+            "appliance_type_id": appliance_type.appliance_type_id,
+            "name": appliance_type.name,
+            "is_system": appliance_type.is_system,
+            "has_downstream_sockets": appliance_type.has_downstream_sockets,
+            "is_critical": appliance_type.is_critical,
+        }
+        for appliance_type in appliance_type_rows
+    ]
 
     return {
         "uos": uos,
         "cos": cos,
         "co_sockets": co_sockets,
         "appliances": appliances,
+        "appliance_sockets": appliance_sockets,
+        "appliance_types": appliance_types,
     }
 
 

@@ -47,6 +47,60 @@ def _box(fields: dict[vol.Marker, Any]) -> section:
     return section(vol.Schema(fields), {"collapsed": False})
 
 
+def _options_schema(
+    *,
+    current_mode: str,
+    current_debug_mode: bool,
+    current_socket_region: str,
+    mode_locked: bool,
+) -> vol.Schema:
+    return vol.Schema(
+        {
+            vol.Required(SECTION_SOCKET): _box(
+                {
+                    vol.Optional(CONF_SOCKET_REGION): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=[
+                                selector.SelectOptionDict(
+                                    value=region, label=SOCKET_REGION_LABELS[region]
+                                )
+                                for region in SOCKET_REGIONS
+                                if region != current_socket_region
+                            ]
+                        )
+                    )
+                }
+            ),
+            # Locked, the box holds only its description: the message.
+            vol.Required(SECTION_MODE_LOCKED if mode_locked else SECTION_MODE): _box(
+                {}
+                if mode_locked
+                else {
+                    vol.Optional(CONF_MODE, default=current_mode): selector.SelectSelector(
+                        selector.SelectSelectorConfig(
+                            options=list(MODES),
+                            mode=selector.SelectSelectorMode.LIST,
+                            # Each choice's label explains it (strings.json
+                            # "selector"); the field's description says
+                            # which changes stage at all.
+                            translation_key=CONF_MODE,
+                        )
+                    )
+                }
+            ),
+            # Last: debug mode is developer-only, not a setting for a
+            # real install.
+            vol.Required(SECTION_DEBUG): _box(
+                {
+                    vol.Optional(
+                        CONF_DEBUG_MODE, default=current_debug_mode
+                    ): selector.BooleanSelector()
+                }
+            ),
+        }
+    )
+
+
 class OutletBinderConfigFlow(ConfigFlow, domain=DOMAIN):
     """Handle a config flow for Outlet & Appliance Binding."""
 
@@ -113,50 +167,11 @@ class OutletBinderOptionsFlow(OptionsFlowWithReload):
         current_socket_region = self.config_entry.options.get(
             CONF_SOCKET_REGION, DEFAULT_SOCKET_REGION
         )
-        schema = vol.Schema(
-            {
-                vol.Required(SECTION_SOCKET): _box(
-                    {
-                        vol.Optional(CONF_SOCKET_REGION): selector.SelectSelector(
-                            selector.SelectSelectorConfig(
-                                options=[
-                                    selector.SelectOptionDict(
-                                        value=region, label=SOCKET_REGION_LABELS[region]
-                                    )
-                                    for region in SOCKET_REGIONS
-                                    if region != current_socket_region
-                                ]
-                            )
-                        )
-                    }
-                ),
-                # Locked, the box holds only its description: the message.
-                vol.Required(SECTION_MODE_LOCKED if mode_locked else SECTION_MODE): _box(
-                    {}
-                    if mode_locked
-                    else {
-                        vol.Optional(CONF_MODE, default=current_mode): selector.SelectSelector(
-                            selector.SelectSelectorConfig(
-                                options=list(MODES),
-                                mode=selector.SelectSelectorMode.LIST,
-                                # Each choice's label explains it (strings.json
-                                # "selector"); the field's description says
-                                # which changes stage at all.
-                                translation_key=CONF_MODE,
-                            )
-                        )
-                    }
-                ),
-                # Last: debug mode is developer-only, not a setting for a
-                # real install.
-                vol.Required(SECTION_DEBUG): _box(
-                    {
-                        vol.Optional(
-                            CONF_DEBUG_MODE, default=current_debug_mode
-                        ): selector.BooleanSelector()
-                    }
-                ),
-            }
+        schema = _options_schema(
+            current_mode=current_mode,
+            current_debug_mode=current_debug_mode,
+            current_socket_region=current_socket_region,
+            mode_locked=mode_locked,
         )
         return self.async_show_form(
             step_id="init",
